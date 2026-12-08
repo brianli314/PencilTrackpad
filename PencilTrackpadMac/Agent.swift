@@ -1,0 +1,449 @@
+import AppKit
+import Combine
+import CryptoKit
+import Foundation
+
+enum DeviceState: Equatable {
+    case checking, noApp, ready, connecting, pairing, connected
+}
+
+struct DeviceInfo: Identifiable, Equatable {
+    let id: Int            // usbmuxd's id while plugged in
+    let udid: String       // stable device id
+    var state: DeviceState = .checking
+    var appName: String?
+    var error: String?
+    var short: String { String(udid.suffix(4)).uppercased() }
+}
+
+struct PairingRequest: Identifiable, Equatable {
+    let id = UUID()
+    let deviceID: Int
+    let name: String
+    let short: String
+}
+
+/// Finds iPads with Pencil Trackpad open, connects when asked, checks the
+/// pairing key, and turns the iPad's messages into mouse events.
+///
+/// Security (same as agent.py):
+/// - Only the USB cable: the iPad app listens on 127.0.0.1, reached via usbmuxd.
+/// - Pairing: the key is given to an iPad only after you approve it here; every
+///   later connection must prove it has the key (HMAC challenge-response).
+/// - 5 failed proofs within a minute block new connections for 5 minutes.
+/// - Pointer input only.
+@MainActor
+final class Agent: ObservableObject {
+    static let appPort: UInt16 = 2345   // must match MacLink.port in the iPad app
+
+    @Published private(set) var devices: [DeviceInfo] = []
+    @Published private(set) var pairingRequest: PairingRequest?
+    @Published private(set) var paused = false
+    @Published private(set) var usbOK = true
+    @Published private(set) var axTrusted = false
+    @Published private(set) var lastEvent: String?
+    @Published private(set) var activeID: Int?
+    @Published private(set) var names: [String: String]
+    @Published private(set) var paired: [String]
+    @Published var autoConnect: Bool {
+        didSet { UserDefaults.standard.set(autoConnect, forKey: "autoConnect") }
+    }
+
+    var visibleDevices: [DeviceInfo] {
+        devices.filter { [.ready, .connecting, .pairing, .connected].contains($0.state) }
+    }
+    var otherCount: Int { devices.count - visibleDevices.count }
+    var activeName: String? { activeID.map { name($0) } }
+    var isLocked: Bool { limiter.isBlocked }
+
+    @MainActor
+    private final class Runtime {
+        var busy = false        // a tunnel to the app is open (probe or session)
+        var cancel = false      // you clicked Disconnect/Cancel
+        var noAuto = false      // ... so don't auto-reconnect until you click Connect
+        var socket: MuxSocket?
+        var probe: Task<Void, Never>?
+    }
+
+    private let mouse = Mouse()
+    private var key: String
+    private var limiter = Limiter()
+    private var runtimes: [Int: Runtime] = [:]
+    private var pairContinuation: CheckedContinuation<Bool, Never>?
+
+    init() {
+        let defaults = UserDefaults.standard
+        var storedKey = defaults.string(forKey: "pairKey") ?? ""
+        if storedKey.count < 32 {
+            storedKey = Self.randomToken()
+            defaults.set(storedKey, forKey: "pairKey")
+        }
+        key = storedKey
+        names = defaults.dictionary(forKey: "names") as? [String: String] ?? [:]
+        paired = defaults.stringArray(forKey: "paired") ?? []
+        autoConnect = defaults.bool(forKey: "autoConnect")
+
+        axTrusted = Accessibility.isTrusted
+        if !axTrusted { Accessibility.prompt() }
+        Task { [weak self] in await self?.watchUSB() }
+        Task { [weak self] in await self?.watchAccessibility() }
+    }
+
+    // MARK: Commands from the menu
+
+    func connect(_ id: Int) {
+        guard let rt = runtimes[id], let d = device(id), d.state == .ready else { return }
+        rt.noAuto = false
+        startSession(id)
+    }
+
+    func userDisconnect(_ id: Int) {
+        runtimes[id]?.noAuto = true
+        disconnect(id)
+    }
+
+    func answerPair(_ ok: Bool) {
+        let cont = pairContinuation
+        pairContinuation = nil
+        pairingRequest = nil
+        cont?.resume(returning: ok)
+    }
+
+    func setPaused(_ value: Bool) {
+        paused = value
+        if value { mouse.release() }
+        note(value ? "Input paused" : "Input resumed")
+        if let id = activeID, let socket = runtimes[id]?.socket {
+            send(socket, ["t": "status", "paused": value])
+        }
+    }
+
+    func rename(_ id: Int, to newName: String) {
+        guard let udid = device(id)?.udid else { return }
+        let trimmed = String(newName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        if trimmed.isEmpty { names[udid] = nil } else { names[udid] = trimmed }
+        UserDefaults.standard.set(names, forKey: "names")
+    }
+
+    func forgetAllPairings() {
+        key = Self.randomToken()
+        UserDefaults.standard.set(key, forKey: "pairKey")
+        paired = []
+        UserDefaults.standard.set(paired, forKey: "paired")
+        for d in devices {
+            update(d.id) { $0.error = nil }
+            disconnect(d.id)
+        }
+        note("Forgot all pairings; iPads will ask to pair again")
+    }
+
+    func name(_ id: Int) -> String {
+        guard let d = device(id) else { return "iPad" }
+        return names[d.udid] ?? d.appName ?? "iPad"
+    }
+
+    // MARK: USB devices
+
+    private func watchUSB() async {
+        while !Task.isCancelled {
+            if let socket = await Usbmux.listen() {
+                usbOK = true
+                while let event = await Usbmux.nextEvent(socket) {
+                    switch event {
+                    case let .attached(id, udid, usb):
+                        if usb && device(id) == nil { addDevice(id, udid: udid) }
+                    case let .detached(id):
+                        removeDevice(id)
+                    case .other:
+                        break
+                    }
+                }
+            }
+            usbOK = false
+            for d in devices { removeDevice(d.id) }
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    private func addDevice(_ id: Int, udid: String) {
+        devices.append(DeviceInfo(id: id, udid: udid))
+        let rt = Runtime()
+        runtimes[id] = rt
+        rt.probe = Task { [weak self] in await self?.probeLoop(id) }
+    }
+
+    private func removeDevice(_ id: Int) {
+        if let rt = runtimes[id] {
+            rt.probe?.cancel()
+            if device(id)?.state == .connected { note("\(name(id)) unplugged") }
+            disconnect(id)
+        }
+        runtimes[id] = nil
+        devices.removeAll { $0.id == id }
+    }
+
+    /// Checks whether the app is open by connecting briefly and reading its
+    /// hello (no session is started on the iPad).
+    private func probeLoop(_ id: Int) async {
+        while let rt = runtimes[id], !Task.isCancelled {
+            var wait = 0.5
+            if !rt.busy, let d = device(id), [.checking, .noApp, .ready].contains(d.state) {
+                let open = await probe(id, rt)
+                guard runtimes[id] != nil else { return }
+                if let d = device(id), [.checking, .noApp, .ready].contains(d.state) {
+                    update(id) { $0.state = open ? .ready : .noApp }
+                }
+                wait = open ? 2.5 : 1.5
+                if open, autoConnect, let d = device(id), d.state == .ready, paired.contains(d.udid),
+                   activeID == nil, d.error == nil, !rt.noAuto, !limiter.isBlocked {
+                    startSession(id)
+                }
+            }
+            try? await Task.sleep(for: .seconds(wait))
+        }
+    }
+
+    private func probe(_ id: Int, _ rt: Runtime) async -> Bool {
+        rt.busy = true
+        defer { rt.busy = false }
+        guard case let .connected(socket) = await Usbmux.connect(device: id, port: Self.appPort) else {
+            return false
+        }
+        defer { socket.close() }
+        guard let hello = await readMessage(socket, timeout: 1.5), hello["t"] as? String == "hello" else {
+            return false
+        }
+        if let n = hello["name"] as? String { update(id) { $0.appName = String(n.prefix(40)) } }
+        return true
+    }
+
+    // MARK: Sessions
+
+    private func startSession(_ id: Int) {
+        guard let rt = runtimes[id] else { return }
+        if let other = activeID, other != id { disconnect(other) }
+        rt.cancel = false
+        update(id) { $0.state = .connecting; $0.error = nil }
+        Task { [weak self] in await self?.runSession(id) }
+    }
+
+    private func disconnect(_ id: Int) {
+        guard let rt = runtimes[id] else { return }
+        rt.cancel = true
+        if pairingRequest?.deviceID == id { answerPair(false) }
+        rt.socket?.close()
+    }
+
+    private func runSession(_ id: Int) async {
+        guard let rt = runtimes[id] else { return }
+        while rt.busy { try? await Task.sleep(for: .milliseconds(50)) }   // let a probe finish
+        guard !rt.cancel, runtimes[id] != nil else {
+            update(id) { $0.state = .ready }
+            return
+        }
+        rt.busy = true
+        guard case let .connected(socket) = await Usbmux.connect(device: id, port: Self.appPort) else {
+            rt.busy = false
+            update(id) { $0.state = .noApp }
+            return
+        }
+        rt.socket = socket
+        await session(id, socket, rt)
+        socket.close()
+        rt.socket = nil
+        rt.busy = false
+        if activeID == id {
+            activeID = nil
+            mouse.release()
+            note("Disconnected from \(name(id))")
+        }
+        update(id) { $0.state = .ready }   // the prober corrects this if the app closed
+    }
+
+    private func session(_ id: Int, _ socket: MuxSocket, _ rt: Runtime) async {
+        guard let hello = await readMessage(socket, timeout: 5), hello["t"] as? String == "hello" else {
+            if !rt.cancel { update(id) { $0.error = "The app didn't respond" } }
+            return
+        }
+        if let n = hello["name"] as? String { update(id) { $0.appName = String(n.prefix(40)) } }
+        if limiter.isBlocked {
+            let message = "Too many failed attempts. Try again in a few minutes."
+            update(id) { $0.error = message }
+            send(socket, ["t": "error", "code": "locked", "msg": message])
+            return
+        }
+
+        var nonce = Self.randomHex(16)
+        send(socket, ["t": "challenge", "nonce": nonce])
+        var reply = await readMessage(socket, timeout: 5)
+
+        if reply?["t"] as? String == "pair" {
+            let approved = await askPair(id)
+            guard approved else {
+                if rt.cancel || socket.isClosed { return }      // you clicked Cancel / unplugged
+                update(id) { $0.error = "Pairing wasn't approved" }
+                send(socket, ["t": "error", "code": "declined", "msg": "Pairing wasn't approved on the Mac."])
+                return
+            }
+            update(id) { $0.state = .connecting }
+            send(socket, ["t": "paired", "key": key])
+            nonce = Self.randomHex(16)
+            send(socket, ["t": "challenge", "nonce": nonce])
+            reply = await readMessage(socket, timeout: 5)
+        }
+
+        guard let reply else { return }                         // app went away: not a failed proof
+        let expected = Self.hmacHex(key: key, message: nonce)
+        guard reply["t"] as? String == "auth", let mac = reply["mac"] as? String,
+              Self.constantTimeEqual(mac, expected) else {
+            if limiter.fail() { note("Too many failed attempts; refusing connections for 5 min") }
+            if let udid = device(id)?.udid { setPaired(udid, false) }
+            update(id) { $0.error = "The iPad has an old pairing. Click Connect to pair again." }
+            send(socket, ["t": "error", "code": "badkey", "msg": "This Mac's pairing changed. Pair again."])
+            return
+        }
+        limiter.reset()
+        if let udid = device(id)?.udid { setPaired(udid, true) }
+
+        if let other = activeID, other != id { disconnect(other) }
+        activeID = id
+        update(id) { $0.state = .connected }
+        note("Connected to \(name(id))")
+        send(socket, ["t": "ok", "paused": paused])
+
+        while let line = await socket.readLine() {
+            guard activeID == id else { return }
+            if !paused, let msg = json(line) { apply(msg) }
+        }
+    }
+
+    private func askPair(_ id: Int) async -> Bool {
+        guard let d = device(id) else { return false }
+        answerPair(false)                                       // only one request at a time
+        let request = PairingRequest(deviceID: id, name: name(id), short: d.short)
+        pairingRequest = request
+        update(id) { $0.state = .pairing }
+        let approved = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            pairContinuation = cont
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(60))
+                if self?.pairingRequest?.id == request.id { self?.answerPair(false) }
+            }
+        }
+        note(approved ? "Paired with \(name(id))" : "Pairing with \(name(id)) declined")
+        return approved
+    }
+
+    private func apply(_ msg: [String: Any]) {
+        switch msg["t"] as? String {
+        case "move": mouse.move(dx: Self.num(msg["dx"]), dy: Self.num(msg["dy"]))
+        case "down": mouse.down()
+        case "up": mouse.up()
+        case "click": mouse.click()
+        case "rclick": mouse.rightClick()
+        case "scroll": mouse.scroll(dx: Self.num(msg["dx"]), dy: Self.num(msg["dy"]))
+        default: break
+        }
+    }
+
+    // MARK: Helpers
+
+    private func watchAccessibility() async {
+        while !Task.isCancelled {
+            let trusted = Accessibility.isTrusted
+            if trusted != axTrusted { axTrusted = trusted }
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    private func device(_ id: Int) -> DeviceInfo? {
+        devices.first { $0.id == id }
+    }
+
+    private func update(_ id: Int, _ change: (inout DeviceInfo) -> Void) {
+        guard let i = devices.firstIndex(where: { $0.id == id }) else { return }
+        change(&devices[i])
+    }
+
+    private func setPaired(_ udid: String, _ value: Bool) {
+        if value, !paired.contains(udid) { paired.append(udid) }
+        if !value { paired.removeAll { $0 == udid } }
+        UserDefaults.standard.set(paired, forKey: "paired")
+    }
+
+    private func note(_ text: String) {
+        let time = Date().formatted(date: .omitted, time: .shortened)
+        lastEvent = "\(time) · \(text)"
+        print(lastEvent ?? "")
+    }
+
+    private func readMessage(_ socket: MuxSocket, timeout: Double) async -> [String: Any]? {
+        guard let line = await socket.readLine(timeout: timeout) else { return nil }
+        return json(line) ?? [:]
+    }
+
+    private func json(_ data: Data) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private func send(_ socket: MuxSocket, _ obj: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        socket.send(data + Data([0x0A]))
+    }
+
+    private static func num(_ value: Any?) -> Double {
+        guard let d = (value as? NSNumber)?.doubleValue, d.isFinite else { return 0 }
+        return min(max(d, -400), 400)
+    }
+
+    private static func randomBytes(_ count: Int) -> Data {
+        SymmetricKey(size: SymmetricKeySize(bitCount: count * 8)).withUnsafeBytes { Data($0) }
+    }
+
+    private static func randomHex(_ count: Int) -> String {
+        randomBytes(count).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func randomToken() -> String {
+        randomBytes(32).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func hmacHex(key: String, message: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: Data(key.utf8)))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.utf8), y = Array(b.utf8)
+        guard x.count == y.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<x.count { diff |= x[i] ^ y[i] }
+        return diff == 0
+    }
+}
+
+/// 5 failed key proofs within a minute → refuse new connections for 5 minutes.
+struct Limiter {
+    private var fails: [TimeInterval] = []
+    private var blockedUntil: TimeInterval = 0
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    var isBlocked: Bool { blockedUntil > now }
+
+    /// Records a failure; returns true if this one triggered the block.
+    mutating func fail() -> Bool {
+        let t = now
+        fails = fails.filter { t - $0 < 60 } + [t]
+        guard fails.count >= 5 else { return false }
+        blockedUntil = t + 300
+        fails = []
+        return true
+    }
+
+    mutating func reset() {
+        fails = []
+    }
+}

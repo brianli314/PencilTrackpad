@@ -1,0 +1,153 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+
+/// Posts mouse events (move, click, drag, scroll) to macOS.
+/// Needs Accessibility permission for this app.
+@MainActor
+final class Mouse {
+    private var buttonDown = false
+    private var clicks = 1
+    private var lastUpTime: TimeInterval = 0
+    private var lastUpPosition: CGPoint?
+    private var scrollRemainder = CGPoint.zero
+    private var deltaRemainder = CGPoint.zero
+    private var trackedPosition: CGPoint?
+    private var trackedTime: TimeInterval = 0
+    private var displayRects: [CGRect] = []
+    private var displayRectsTime: TimeInterval = 0
+
+    private let doubleClickTime: TimeInterval = 0.5
+    private let doubleClickDistance: CGFloat = 8
+    private let resyncTime: TimeInterval = 0.3   // after this long idle, re-read the real cursor
+
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    func move(dx: Double, dy: Double) {
+        let p = position()
+        let target = clamp(CGPoint(x: p.x + dx, y: p.y + dy))
+        // Games read how far the mouse moved (delta), not where the cursor is,
+        // and keep reading it while the cursor is hidden/locked or at a screen edge.
+        deltaRemainder.x += dx
+        deltaRemainder.y += dy
+        let ddx = deltaRemainder.x.rounded(.towardZero)
+        let ddy = deltaRemainder.y.rounded(.towardZero)
+        deltaRemainder.x -= ddx
+        deltaRemainder.y -= ddy
+        post(buttonDown ? .leftMouseDragged : .mouseMoved, at: target, button: .left,
+             delta: (Int64(ddx), Int64(ddy)))
+    }
+
+    func down() {
+        guard !buttonDown else { return }
+        let p = position()
+        if let last = lastUpPosition, now - lastUpTime < doubleClickTime,
+           hypot(p.x - last.x, p.y - last.y) <= doubleClickDistance {
+            clicks = min(clicks + 1, 3)
+        } else {
+            clicks = 1
+        }
+        post(.leftMouseDown, at: p, button: .left, clicks: clicks)
+        buttonDown = true
+    }
+
+    func up() {
+        guard buttonDown else { return }
+        let p = position()
+        post(.leftMouseUp, at: p, button: .left, clicks: clicks)
+        buttonDown = false
+        lastUpTime = now
+        lastUpPosition = p
+    }
+
+    func click() {
+        down()
+        up()
+    }
+
+    func rightClick() {
+        up()
+        let p = position()
+        post(.rightMouseDown, at: p, button: .right, clicks: 1)
+        post(.rightMouseUp, at: p, button: .right, clicks: 1)
+    }
+
+    func scroll(dx: Double, dy: Double) {
+        scrollRemainder.x += dx
+        scrollRemainder.y += dy
+        let ix = Int32(scrollRemainder.x.rounded(.towardZero))
+        let iy = Int32(scrollRemainder.y.rounded(.towardZero))
+        scrollRemainder.x -= CGFloat(ix)
+        scrollRemainder.y -= CGFloat(iy)
+        guard ix != 0 || iy != 0 else { return }
+        CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                wheel1: iy, wheel2: ix, wheel3: 0)?.post(tap: .cghidEventTap)
+    }
+
+    /// Lets go of the button (on disconnect, pause or quit).
+    func release() {
+        up()
+    }
+
+    // MARK: Helpers
+
+    private func position() -> CGPoint {
+        // During a stroke, use the position we last posted: asking macOS
+        // between rapid events can return a stale location and cause jumps.
+        if let p = trackedPosition, now - trackedTime < resyncTime { return p }
+        return CGEvent(source: nil)?.location ?? .zero
+    }
+
+    private func post(_ type: CGEventType, at p: CGPoint, button: CGMouseButton, clicks: Int? = nil,
+                      delta: (x: Int64, y: Int64)? = nil) {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                  mouseCursorPosition: p, mouseButton: button) else { return }
+        if let clicks {
+            event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        }
+        if let delta {
+            event.setIntegerValueField(.mouseEventDeltaX, value: delta.x)
+            event.setIntegerValueField(.mouseEventDeltaY, value: delta.y)
+        }
+        event.post(tap: .cghidEventTap)
+        trackedPosition = p
+        trackedTime = now
+    }
+
+    /// Keeps the cursor on a screen (nearest point if it would leave all of them).
+    private func clamp(_ p: CGPoint) -> CGPoint {
+        if now - displayRectsTime > 2 || displayRects.isEmpty {
+            var count: UInt32 = 0
+            var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+            if CGGetActiveDisplayList(16, &ids, &count) == .success {
+                displayRects = ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+            }
+            displayRectsTime = now
+        }
+        var best = p
+        var bestDistance = CGFloat.infinity
+        for r in displayRects {
+            let c = CGPoint(x: min(max(p.x, r.minX), r.maxX - 1), y: min(max(p.y, r.minY), r.maxY - 1))
+            let d = hypot(c.x - p.x, c.y - p.y)
+            if d == 0 { return p }
+            if d < bestDistance { best = c; bestDistance = d }
+        }
+        return best
+    }
+}
+
+@MainActor
+enum Accessibility {
+    static var isTrusted: Bool { AXIsProcessTrusted() }
+
+    /// Shows macOS's "allow this app to control your computer" prompt.
+    static func prompt() {
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    static func openSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
