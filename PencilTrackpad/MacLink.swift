@@ -2,7 +2,6 @@ import Combine
 import CryptoKit
 import Foundation
 import Network
-import Security
 import SwiftUI
 
 /// The connection to agent.py on the Mac.
@@ -308,7 +307,6 @@ enum KeyStore {
     }
 
     static func load() -> String? {
-        migrateFromKeychain()
         guard let url, let data = try? Data(contentsOf: url),
               let key = String(data: data, encoding: .utf8), !key.isEmpty else { return nil }
         return key
@@ -328,32 +326,5 @@ enum KeyStore {
 
     static func delete() {
         if let url { try? FileManager.default.removeItem(at: url) }
-        SecItemDelete(keychainQuery as CFDictionary)
-    }
-
-    // Earlier versions kept the key in the Keychain, which iPadOS can keep
-    // after the app is deleted. Move it into the file once, then remove it.
-    private static var migrated = false
-    private static var keychainQuery: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "pencil-trackpad",
-            kSecAttrAccount as String: "mac-key",
-        ]
-    }
-
-    private static func migrateFromKeychain() {
-        guard !migrated else { return }
-        migrated = true
-        var query = keychainQuery
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data, let old = String(data: data, encoding: .utf8) else { return }
-        if let url, !FileManager.default.fileExists(atPath: url.path) {
-            save(old)
-        }
-        SecItemDelete(keychainQuery as CFDictionary)
     }
 }
