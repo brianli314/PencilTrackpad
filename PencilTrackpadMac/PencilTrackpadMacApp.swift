@@ -25,6 +25,7 @@ struct MenuView: View {
     @State private var editingID: Int?
     @State private var draftName = ""
     @State private var confirmForget = false
+    @State private var confirmUninstall = false
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -88,7 +89,14 @@ struct MenuView: View {
                     .lineLimit(1)
             }
             Divider()
-            footer
+            if let error = agent.uninstallError {
+                Banner(title: "Couldn't uninstall", text: error)
+            }
+            if confirmUninstall {
+                uninstallCard
+            } else {
+                footer
+            }
         }
         .padding(14)
         .frame(width: 340)
@@ -232,6 +240,29 @@ struct MenuView: View {
         }
     }
 
+    private var uninstallCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Uninstall Pencil Trackpad?").font(.subheadline.weight(.semibold))
+            Text("This erases your pairings, iPad names and settings on this Mac, "
+                 + "then moves the app to the Trash and quits.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { confirmUninstall = false }
+                Button("Uninstall", role: .destructive) {
+                    Task {
+                        await agent.uninstall()        // returns only if it failed
+                        confirmUninstall = false
+                        openAtLogin = SMAppService.mainApp.status == .enabled
+                    }
+                }
+            }
+            .disabled(agent.uninstalling)
+        }
+    }
+
     private var footer: some View {
         HStack {
             if confirmForget {
@@ -243,7 +274,11 @@ struct MenuView: View {
                     confirmForget = false
                 }
             } else {
-                Button("Forget all pairings…") { confirmForget = true }
+                Menu("More") {
+                    Button("Forget all pairings…") { confirmForget = true }
+                    Button("Uninstall…") { confirmUninstall = true }
+                }
+                .fixedSize()
                 Spacer()
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .keyboardShortcut("q")

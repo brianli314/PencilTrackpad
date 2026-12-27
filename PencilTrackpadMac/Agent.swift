@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import Foundation
+import ServiceManagement
 
 enum DeviceState: Equatable {
     case checking, noApp, ready, connecting, pairing, connected
@@ -45,6 +46,8 @@ final class Agent: ObservableObject {
     @Published private(set) var activeID: Int?
     @Published private(set) var names: [String: String]
     @Published private(set) var paired: [String]
+    @Published private(set) var uninstalling = false
+    @Published private(set) var uninstallError: String?
     @Published var autoConnect: Bool {
         didSet { UserDefaults.standard.set(autoConnect, forKey: "autoConnect") }
     }
@@ -135,6 +138,63 @@ final class Agent: ObservableObject {
             disconnect(d.id)
         }
         note("Forgot all pairings; iPads will ask to pair again")
+    }
+
+    // MARK: Uninstall
+
+    /// Removes what the app keeps on this Mac (preferences, including the pairing
+    /// key; the login item; the Accessibility permission), moves the app to the
+    /// Trash and quits. Preferences are erased last, so if the app can't be
+    /// moved, pairings and settings are still there.
+    func uninstall() async {
+        guard !uninstalling else { return }
+        uninstalling = true
+        uninstallError = nil
+        defer { uninstalling = false }
+
+        let app = Bundle.main.bundleURL
+        guard let bundleID = Bundle.main.bundleIdentifier,
+              FileManager.default.isDeletableFile(atPath: app.path) else {
+            uninstallError = "macOS won't let the app be moved from where it is. Move it to Applications, open it there and try again."
+            return
+        }
+
+        let wasLoginItem = SMAppService.mainApp.status == .enabled
+        if wasLoginItem {
+            do {
+                try await SMAppService.mainApp.unregister()
+            } catch {
+                uninstallError = "Couldn't turn off Open at login: \(error.localizedDescription)"
+                return
+            }
+        }
+
+        for d in devices { userDisconnect(d.id) }
+        mouse.release()
+        Accessibility.reset(bundleID: bundleID)   // while macOS can still look the app up by its id
+
+        do {
+            _ = try await NSWorkspace.shared.recycle([app])
+        } catch {
+            if wasLoginItem { try? SMAppService.mainApp.register() }
+            uninstallError = "Couldn't move the app to the Trash: \(error.localizedDescription)"
+            return
+        }
+
+        Self.eraseSavedData(bundleID: bundleID)
+        exit(0)   // not terminate(): AppKit can write preferences again on the way out
+    }
+
+    private static func eraseSavedData(bundleID: String) {
+        UserDefaults.standard.removePersistentDomain(forName: bundleID)
+        UserDefaults.standard.synchronize()
+        guard let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
+        for path in ["Preferences/\(bundleID).plist",
+                     "Caches/\(bundleID)",
+                     "HTTPStorages/\(bundleID)",
+                     "Saved Application State/\(bundleID).savedState"] {
+            try? FileManager.default.removeItem(at: library.appendingPathComponent(path))
+        }
     }
 
     func name(_ id: Int) -> String {

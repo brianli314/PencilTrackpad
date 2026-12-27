@@ -161,6 +161,20 @@ enum Accessibility {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
 
+    /// Asks macOS to forget this app's Accessibility permission. Best effort:
+    /// macOS may still list the app until you remove it in System Settings.
+    static func reset(bundleID: String) {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        task.arguments = ["reset", "Accessibility", bundleID]
+        do {
+            try task.run()
+            task.waitUntilExit()
+        } catch {
+            print("Couldn't reset Accessibility permission:", error)
+        }
+    }
+
     static func openSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
