@@ -88,6 +88,11 @@ final class Agent: ObservableObject {
 
         axTrusted = Accessibility.isTrusted
         if !axTrusted { Accessibility.prompt() }
+        // Quitting mid-drag (or with drag lock on) must not leave the button held.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.mouse.release() }
+        }
         Task { [weak self] in await self?.watchUSB() }
         Task { [weak self] in await self?.watchAccessibility() }
     }
