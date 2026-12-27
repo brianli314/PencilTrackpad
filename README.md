@@ -40,6 +40,7 @@ With a free Apple ID, the iPad app stops opening after 7 days. Run it from Xcode
 
 - **USB only:** the iPad app listens on its own loopback address (port 2345), which the Mac reaches through macOS's USB service. Nothing on your network can connect.
 - **Pairing:** a new iPad needs your approval on the Mac. After that, every connection must prove it has the pairing key.
+- **Forgetting:** "Forget pairing" on either device clears both and unpairs every iPad. If they aren't connected, the other side is cleared the next time they connect or pair.
 - **Lockout:** 5 failed proofs within a minute block new connections for 5 minutes.
 - **Pointer only:** the Mac accepts moves, clicks, drags and scrolling, never typing.
 
@@ -48,7 +49,13 @@ Known limits: the iPad doesn't check that the Mac is genuine, all paired iPads s
 ## Uninstall
 
 - **iPad:** delete the app. Its key and settings go with it.
-- **Mac:** click the pencil in the menu bar, then **More > Uninstall…**. Dragging the app to the Trash leaves its preferences behind. macOS may still list the app under Accessibility; remove it there.
+- **Mac:** click the pencil in the menu bar, then **More > Uninstall…**. It also clears a connected iPad's pairing. Dragging the app to the Trash instead leaves its preferences behind.
+
+macOS keeps its own records, so check these in System Settings afterward and remove the app if it's still listed: **Privacy & Security > Accessibility** and **General > Login Items & Extensions**. Then empty the Trash. To look for leftover files (this only lists them):
+
+```
+find ~/Library -iname '*PencilTrackpadMac*' -not -path '*/Developer/*' 2>/dev/null
+```
 
 ## Tests
 
@@ -56,4 +63,4 @@ Known limits: the iPad doesn't check that the Mac is genuine, all paired iPads s
 swift test
 ```
 
-This covers the pairing checks and the hover smoothing. The apps themselves are built from the Xcode project.
+This covers the pairing checks, the hover smoothing and which files Uninstall removes. The apps themselves are built from the Xcode project.

@@ -37,7 +37,6 @@ final class MacLink: ObservableObject {
     private var paused = false
     private var stopped = true
     private var lastError: String?
-    private(set) var macSupportsPath = false     // older Mac apps only understand single moves
     private var awaitingPair = false     // only accept a key right after we asked to pair
 
     var isReady: Bool { authed }
@@ -204,12 +203,14 @@ final class MacLink: ObservableObject {
         case "ok":
             authed = true
             paused = msg["paused"] as? Bool ?? false
-            macSupportsPath = msg["path"] as? Bool ?? false
             if let a = (msg["aspect"] as? NSNumber)?.doubleValue, a > 0.2, a < 5 { displayAspect = a }
             updateReadyStatus()
         case "status":
             paused = msg["paused"] as? Bool ?? false
             updateReadyStatus()
+        case "forget":
+            // Pairing was forgotten on the Mac, which hangs up next.
+            if authed { KeyStore.delete() }
         case "error":
             let code = msg["code"] as? String ?? ""
             if code == "badkey" { KeyStore.delete() }
@@ -245,10 +246,22 @@ final class MacLink: ObservableObject {
         }
     }
 
-    func forgetKey() {
+    /// Forgets the pairing on both sides. Returns false if the Mac isn't
+    /// connected: it then finds out when this iPad next asks to pair.
+    func forgetKey() -> Bool {
         KeyStore.delete()
         lastError = nil
-        connection?.cancel()
+        guard authed, let conn = connection else {
+            connection?.cancel()
+            return false
+        }
+        send(["t": "forget"])
+        authed = false
+        // Hang up once the message is out.
+        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                  completion: .contentProcessed { _ in conn.cancel() })
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { conn.cancel() }
+        return true
     }
 
     func setLocalPaused(_ value: Bool) {
@@ -259,7 +272,6 @@ final class MacLink: ObservableObject {
         authed = false
         awaitingPair = false
         paused = false
-        macSupportsPath = false
         buffer = Data()
         onReset?()
     }

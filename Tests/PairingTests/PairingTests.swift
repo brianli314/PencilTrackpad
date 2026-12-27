@@ -1,5 +1,5 @@
 import XCTest
-@testable import Pairing
+@testable import MacLogic
 
 final class PairingTests: XCTestCase {
     // RFC 4231, test case 2: a published HMAC-SHA256 answer, so a change to the

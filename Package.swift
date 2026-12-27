@@ -8,10 +8,10 @@ let package = Package(
     platforms: [.macOS(.v13)],
     targets: [
         .target(
-            name: "Pairing",
+            name: "MacLogic",
             path: "PencilTrackpadMac",
             exclude: ["Agent.swift", "Assets.xcassets", "Mouse.swift", "PencilTrackpadMacApp.swift", "Usbmux.swift"],
-            sources: ["Pairing.swift"]
+            sources: ["Pairing.swift", "SavedData.swift"]
         ),
         .target(
             name: "PathSmoothing",
@@ -20,6 +20,7 @@ let package = Package(
             sources: ["PathSmoothing.swift"]
         ),
         .testTarget(name: "PathSmoothingTests", dependencies: ["PathSmoothing"], path: "Tests/PathSmoothingTests"),
-        .testTarget(name: "PairingTests", dependencies: ["Pairing"], path: "Tests/PairingTests"),
+        .testTarget(name: "PairingTests", dependencies: ["MacLogic"], path: "Tests/PairingTests"),
+        .testTarget(name: "SavedDataTests", dependencies: ["MacLogic"], path: "Tests/SavedDataTests"),
     ]
 )

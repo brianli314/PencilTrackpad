@@ -45,6 +45,12 @@ struct MenuView: View {
                 Banner(title: "Connections paused",
                        text: "Too many failed pairing checks. Try again in a few minutes.")
             }
+            if agent.forgetPending {
+                Banner(title: "Only cleared on this Mac",
+                       text: "A paired iPad isn't connected, so it still has its old key. The key no longer works, "
+                           + "and the iPad erases it the next time you click Connect.",
+                       button: "OK") { agent.dismissForgetNotice() }
+            }
             if let request = agent.pairingRequest {
                 pairingCard(request)
             }
@@ -244,7 +250,7 @@ struct MenuView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Uninstall Pencil Trackpad?").font(.subheadline.weight(.semibold))
             Text("This erases your pairings, iPad names and settings on this Mac, "
-                 + "then moves the app to the Trash and quits.")
+                 + "then moves the app to the Trash and quits. A connected iPad forgets its pairing too.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

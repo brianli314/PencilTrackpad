@@ -127,6 +127,7 @@ struct ContentView: View {
 struct SettingsView: View {
     @EnvironmentObject private var link: MacLink
     @Environment(\.dismiss) private var dismiss
+    @State private var macNotCleared = false
     @AppStorage("speed") private var speed = 1.5
     @AppStorage("accel") private var accel = 0.6
     @AppStorage("pressure") private var pressure = 0.35
@@ -197,14 +198,20 @@ struct SettingsView: View {
                 }
                 Section {
                     Button("Forget pairing with Mac", role: .destructive) {
-                        link.forgetKey()
-                        dismiss()
+                        if link.forgetKey() { dismiss() } else { macNotCleared = true }
                     }
                 } footer: {
-                    Text("The next connection will ask you to approve pairing on the Mac again.")
+                    Text("Clears the pairing here and on the Mac, including for any other iPads paired with it. "
+                         + "If the Mac isn't connected now, its side is cleared when you next pair.")
                 }
             }
             .navigationTitle("Settings")
+            .alert("Only cleared on this iPad", isPresented: $macNotCleared) {
+                Button("OK") { dismiss() }
+            } message: {
+                Text("Your Mac isn't connected, so it still has its pairing key. It will be replaced when you "
+                     + "next pair. To clear it now, choose More > Forget all pairings on the Mac.")
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }

@@ -407,7 +407,7 @@ final class TrackpadView: UIView {
     @objc private func flush() {
         guard let link else { return }
         if let last = positions.last {
-            if link.macSupportsPath && positions.count > 1 {
+            if positions.count > 1 {
                 sendPath(positions.map { [round5($0.x), round5($0.y)] }, absolute: true, to: link)
             } else {
                 link.sendInput(["t": "abs", "x": round5(last.x), "y": round5(last.y)])
@@ -416,11 +416,10 @@ final class TrackpadView: UIView {
         }
         moves.removeAll { $0 == .zero }
         if !moves.isEmpty {
-            if link.macSupportsPath && moves.count > 1 {
+            if moves.count > 1 {
                 sendPath(moves.map { [round2($0.x), round2($0.y)] }, absolute: false, to: link)
             } else {
-                let dx = moves.reduce(0) { $0 + Double($1.x) }, dy = moves.reduce(0) { $0 + Double($1.y) }
-                link.sendInput(["t": "move", "dx": round2(dx), "dy": round2(dy)])
+                link.sendInput(["t": "move", "dx": round2(moves[0].x), "dy": round2(moves[0].y)])
             }
             moves = []
         }

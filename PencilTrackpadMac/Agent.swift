@@ -45,6 +45,7 @@ final class Agent: ObservableObject {
     @Published private(set) var activeID: Int?
     @Published private(set) var names: [String: String]
     @Published private(set) var paired: [String]
+    @Published private(set) var forgetPending = false   // a paired iPad wasn't connected to be told
     @Published private(set) var uninstalling = false
     @Published private(set) var uninstallError: String?
     @Published var autoConnect: Bool {
@@ -63,6 +64,7 @@ final class Agent: ObservableObject {
         var busy = false        // a tunnel to the app is open (probe or session)
         var cancel = false      // you clicked Disconnect/Cancel
         var noAuto = false      // ... so don't auto-reconnect until you click Connect
+        var auto = false        // this session was started by auto-connect, not by you
         var socket: MuxSocket?
         var probe: Task<Void, Never>?
     }
@@ -101,7 +103,7 @@ final class Agent: ObservableObject {
     func connect(_ id: Int) {
         guard let rt = runtimes[id], let d = device(id), d.state == .ready else { return }
         rt.noAuto = false
-        startSession(id)
+        startSession(id, auto: false)
     }
 
     func userDisconnect(_ id: Int) {
@@ -132,11 +134,13 @@ final class Agent: ObservableObject {
         UserDefaults.standard.set(names, forKey: "names")
     }
 
+    /// Forgets the pairing on both sides. iPads that aren't connected erase
+    /// their old key when they next try to connect and it's refused.
     func forgetAllPairings() {
-        key = Pairing.newKey()
-        UserDefaults.standard.set(key, forKey: "pairKey")
-        paired = []
-        UserDefaults.standard.set(paired, forKey: "paired")
+        if let id = activeID, let socket = runtimes[id]?.socket { send(socket, ["t": "forget"]) }
+        let connected = activeID.flatMap { device($0)?.udid }
+        if paired.contains(where: { $0 != connected }) { forgetPending = true }
+        replaceKey()
         for d in devices {
             update(d.id) { $0.error = nil }
             disconnect(d.id)
@@ -163,7 +167,8 @@ final class Agent: ObservableObject {
             return
         }
 
-        let wasLoginItem = SMAppService.mainApp.status == .enabled
+        // requiresApproval: still registered, but switched off in System Settings.
+        let wasLoginItem = [.enabled, .requiresApproval].contains(SMAppService.mainApp.status)
         if wasLoginItem {
             do {
                 try await SMAppService.mainApp.unregister()
@@ -173,32 +178,37 @@ final class Agent: ObservableObject {
             }
         }
 
-        for d in devices { userDisconnect(d.id) }
-        mouse.release()
-        Accessibility.reset(bundleID: bundleID)   // while macOS can still look the app up by its id
+        let wasPaused = paused
+        setPaused(true)                            // also lets go of the button
+        Accessibility.reset(bundleID: bundleID)    // while macOS can still look the app up by its id
 
         do {
             _ = try await NSWorkspace.shared.recycle([app])
         } catch {
             if wasLoginItem { try? SMAppService.mainApp.register() }
+            setPaused(wasPaused)
             uninstallError = "Couldn't move the app to the Trash: \(error.localizedDescription)"
             return
         }
 
-        Self.eraseSavedData(bundleID: bundleID)
+        forgetAllPairings()                        // a connected iPad erases its key too
+        try? await Task.sleep(for: .milliseconds(300))   // let that message out
+        SavedData.erase(bundleID: bundleID,
+                        appName: Bundle.main.executableURL?.lastPathComponent ?? "PencilTrackpadMac")
         exit(0)   // not terminate(): AppKit can write preferences again on the way out
     }
 
-    private static func eraseSavedData(bundleID: String) {
-        UserDefaults.standard.removePersistentDomain(forName: bundleID)
-        UserDefaults.standard.synchronize()
-        guard let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
-        for path in ["Preferences/\(bundleID).plist",
-                     "Caches/\(bundleID)",
-                     "HTTPStorages/\(bundleID)",
-                     "Saved Application State/\(bundleID).savedState"] {
-            try? FileManager.default.removeItem(at: library.appendingPathComponent(path))
-        }
+    func dismissForgetNotice() {
+        forgetPending = false
+    }
+
+    /// Makes a new key, so every copy of the old one stops working.
+    private func replaceKey() {
+        key = Pairing.newKey()
+        UserDefaults.standard.set(key, forKey: "pairKey")
+        UserDefaults.standard.removeObject(forKey: "replaceKey")
+        paired = []
+        UserDefaults.standard.set(paired, forKey: "paired")
     }
 
     func name(_ id: Int) -> String {
@@ -260,7 +270,7 @@ final class Agent: ObservableObject {
                 wait = open ? 2.5 : 1.5
                 if open, autoConnect, let d = device(id), d.state == .ready, paired.contains(d.udid),
                    activeID == nil, d.error == nil, !rt.noAuto, !limiter.isBlocked {
-                    startSession(id)
+                    startSession(id, auto: true)
                 }
             }
             try? await Task.sleep(for: .seconds(wait))
@@ -283,10 +293,11 @@ final class Agent: ObservableObject {
 
     // MARK: Sessions
 
-    private func startSession(_ id: Int) {
+    private func startSession(_ id: Int, auto: Bool) {
         guard let rt = runtimes[id] else { return }
         if let other = activeID, other != id { disconnect(other) }
         rt.cancel = false
+        rt.auto = auto
         update(id) { $0.state = .connecting; $0.error = nil }
         Task { [weak self] in await self?.runSession(id) }
     }
@@ -342,6 +353,16 @@ final class Agent: ObservableObject {
         var reply = await readMessage(socket, timeout: 5)
 
         if reply?["t"] as? String == "pair" {
+            // A paired iPad that asks again has forgotten its key. It can't prove
+            // that, so only unlist it now and replace the key once you approve.
+            if let udid = device(id)?.udid, paired.contains(udid) {
+                setPaired(udid, false)
+                UserDefaults.standard.set(true, forKey: "replaceKey")
+                if rt.auto {                                    // don't pop up a request you didn't ask for
+                    note("\(name(id)) forgot its pairing")
+                    return
+                }
+            }
             let approved = await askPair(id)
             guard approved else {
                 if rt.cancel || socket.isClosed { return }      // you clicked Cancel / unplugged
@@ -349,6 +370,7 @@ final class Agent: ObservableObject {
                 send(socket, ["t": "error", "code": "declined", "msg": "Pairing wasn't approved on the Mac."])
                 return
             }
+            if UserDefaults.standard.bool(forKey: "replaceKey") { replaceKey() }
             update(id) { $0.state = .connecting }
             send(socket, ["t": "paired", "key": key])
             nonce = Pairing.newNonce()
@@ -370,13 +392,19 @@ final class Agent: ObservableObject {
 
         if let other = activeID, other != id { disconnect(other) }
         activeID = id
+        forgetPending = false
         update(id) { $0.state = .connected }
         note("Connected to \(name(id))")
-        send(socket, ["t": "ok", "paused": paused, "aspect": mouse.mainDisplayAspect, "path": true])
+        send(socket, ["t": "ok", "paused": paused, "aspect": mouse.mainDisplayAspect])
 
         while let line = await socket.readLine() {
             guard activeID == id else { return }
-            if !paused, let msg = json(line) { apply(msg) }
+            guard let msg = json(line) else { continue }
+            if msg["t"] as? String == "forget" {                // this iPad has already proved it has the key
+                forgetAllPairings()
+                return
+            }
+            if !paused { apply(msg) }
         }
     }
 
