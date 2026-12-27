@@ -37,6 +37,7 @@ final class MacLink: ObservableObject {
     private var paused = false
     private var stopped = true
     private var lastError: String?
+    private(set) var macSupportsPath = false     // older Mac apps only understand single moves
     private var awaitingPair = false     // only accept a key right after we asked to pair
 
     var isReady: Bool { authed }
@@ -203,6 +204,7 @@ final class MacLink: ObservableObject {
         case "ok":
             authed = true
             paused = msg["paused"] as? Bool ?? false
+            macSupportsPath = msg["path"] as? Bool ?? false
             if let a = (msg["aspect"] as? NSNumber)?.doubleValue, a > 0.2, a < 5 { displayAspect = a }
             updateReadyStatus()
         case "status":
@@ -257,6 +259,7 @@ final class MacLink: ObservableObject {
         authed = false
         awaitingPair = false
         paused = false
+        macSupportsPath = false
         buffer = Data()
         onReset?()
     }

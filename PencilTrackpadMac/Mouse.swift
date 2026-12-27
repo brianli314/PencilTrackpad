@@ -17,6 +17,12 @@ final class Mouse {
     private var displayRects: [CGRect] = []
     private var displayRectsTime: TimeInterval = 0
 
+    // Rest of a path being played back (see play).
+    private var pending: [CGPoint] = []
+    private var pendingAbsolute = false
+    private var playback: Task<Void, Never>?
+    static let maxPath = 32                      // must match TrackpadView.maxPath on the iPad
+
     private let doubleClickTime: TimeInterval = 0.5
     private let doubleClickDistance: CGFloat = 8
     private let resyncTime: TimeInterval = 0.3   // after this long idle, re-read the real cursor
@@ -24,6 +30,53 @@ final class Mouse {
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     func move(dx: Double, dy: Double) {
+        finishPath()
+        step(dx: dx, dy: dy)
+    }
+
+    /// Drawpad: jump to a spot on the main display (nx, ny from 0 to 1).
+    func moveTo(nx: Double, ny: Double) {
+        finishPath()
+        jump(nx: nx, ny: ny)
+    }
+
+    /// Several samples from one iPad screen refresh, played back `interval`
+    /// seconds apart. Posted all at once, macOS would merge them and fast curves
+    /// would turn into polygons. Anything that arrives meanwhile finishes the
+    /// path first, so clicks still land where the Pencil was.
+    func play(_ points: [CGPoint], absolute: Bool, interval: Double) {
+        finishPath()
+        guard let first = points.first else { return }
+        pending = Array(points.dropFirst())
+        pendingAbsolute = absolute
+        perform(first, absolute: absolute)
+        guard !pending.isEmpty else { return }
+        let wait = Duration.seconds(min(max(interval, 0.0005), 0.008))
+        playback = Task { [weak self] in
+            let clock = ContinuousClock()
+            var next = clock.now
+            while true {
+                next += wait
+                try? await clock.sleep(until: next, tolerance: .zero)
+                guard !Task.isCancelled, let self, !self.pending.isEmpty else { return }
+                self.perform(self.pending.removeFirst(), absolute: absolute)
+            }
+        }
+    }
+
+    private func finishPath() {
+        playback?.cancel()
+        playback = nil
+        let rest = pending
+        pending = []
+        for point in rest { perform(point, absolute: pendingAbsolute) }
+    }
+
+    private func perform(_ point: CGPoint, absolute: Bool) {
+        if absolute { jump(nx: point.x, ny: point.y) } else { step(dx: point.x, dy: point.y) }
+    }
+
+    private func step(dx: Double, dy: Double) {
         let p = position()
         let target = clamp(CGPoint(x: p.x + dx, y: p.y + dy))
         // Games read how far the mouse moved (delta), not where the cursor is,
@@ -38,8 +91,7 @@ final class Mouse {
              delta: (Int64(ddx), Int64(ddy)))
     }
 
-    /// Drawpad: jump to a spot on the main display (nx, ny from 0 to 1).
-    func moveTo(nx: Double, ny: Double) {
+    private func jump(nx: Double, ny: Double) {
         let r = CGDisplayBounds(CGMainDisplayID())
         let target = CGPoint(x: r.minX + CGFloat(nx) * (r.width - 1),
                              y: r.minY + CGFloat(ny) * (r.height - 1))
@@ -55,6 +107,7 @@ final class Mouse {
     }
 
     func down() {
+        finishPath()
         guard !buttonDown else { return }
         let p = position()
         if let last = lastUpPosition, now - lastUpTime < doubleClickTime,
@@ -68,6 +121,7 @@ final class Mouse {
     }
 
     func up() {
+        finishPath()
         guard buttonDown else { return }
         let p = position()
         post(.leftMouseUp, at: p, button: .left, clicks: clicks)
@@ -89,6 +143,7 @@ final class Mouse {
     }
 
     func scroll(dx: Double, dy: Double) {
+        finishPath()
         scrollRemainder.x += dx
         scrollRemainder.y += dy
         let ix = Int32(scrollRemainder.x.rounded(.towardZero))

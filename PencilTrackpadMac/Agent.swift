@@ -372,7 +372,7 @@ final class Agent: ObservableObject {
         activeID = id
         update(id) { $0.state = .connected }
         note("Connected to \(name(id))")
-        send(socket, ["t": "ok", "paused": paused, "aspect": mouse.mainDisplayAspect])
+        send(socket, ["t": "ok", "paused": paused, "aspect": mouse.mainDisplayAspect, "path": true])
 
         while let line = await socket.readLine() {
             guard activeID == id else { return }
@@ -402,6 +402,17 @@ final class Agent: ObservableObject {
         case "move": mouse.move(dx: Self.num(msg["dx"]), dy: Self.num(msg["dy"]))
         case "abs":
             if let x = Self.unit(msg["x"]), let y = Self.unit(msg["y"]) { mouse.moveTo(nx: x, ny: y) }
+        case "path":
+            let values = (msg["p"] as? [Any] ?? []).prefix(Mouse.maxPath * 2)
+            let absolute = msg["abs"] as? Bool ?? false
+            let points = stride(from: 0, to: values.count - 1, by: 2).compactMap { i -> CGPoint? in
+                if absolute {
+                    guard let x = Self.unit(values[i]), let y = Self.unit(values[i + 1]) else { return nil }
+                    return CGPoint(x: x, y: y)
+                }
+                return CGPoint(x: Self.num(values[i]), y: Self.num(values[i + 1]))
+            }
+            mouse.play(points, absolute: absolute, interval: Self.num(msg["ms"]) / 1000)
         case "down": mouse.down()
         case "up": mouse.up()
         case "click": mouse.click()

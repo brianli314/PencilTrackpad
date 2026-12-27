@@ -50,11 +50,15 @@ final class TrackpadView: UIView {
     private var dragLocked = false              // button held by a Pencil gesture until the next one
     private var hoverSeen = false
     private var hoverLast: CGPoint?
+    private var hoverPrevious: CGPoint?         // the one before hoverLast, for smoothing
     private var hoverT: CFTimeInterval = 0
     private var lastPencil: CFTimeInterval = 0
 
-    // Movement is batched and sent once per screen refresh.
-    private var moveX = 0.0, moveY = 0.0, scrollX = 0.0, scrollY = 0.0
+    // Movement is batched and sent once per screen refresh. Every sample is kept,
+    // because the Pencil reports several per refresh and adding them up would
+    // turn fast curves into straight lines.
+    private var moves: [CGPoint] = []           // trackpad: cursor steps waiting to be sent
+    private var scrollX = 0.0, scrollY = 0.0
     private var velocity = 0.0                         // smoothed, points per ms
     private var lastMoveT: CFTimeInterval = 0
     private var displayLink: CADisplayLink?
@@ -64,7 +68,8 @@ final class TrackpadView: UIView {
     private var hoverMode: Bool { mode == "hover" || (mode == "auto" && hoverSeen) }
     /// Drawpad: each spot on the iPad maps to a fixed spot on the Mac's main display.
     private var absolute: Bool { defaults.string(forKey: "positioning") == "absolute" }
-    private var pendingAbs: CGPoint?            // 0…1 position waiting to be sent
+    private var positions: [CGPoint] = []       // drawpad: 0…1 positions waiting to be sent
+    private static let maxPath = 32             // samples per message; must match Mouse.maxPath on the Mac
     private let areaLayer = CAShapeLayer()      // outline of the drawpad area
     private var fingerCount: Int { contacts.values.filter { !$0.isPencil }.count }
 
@@ -127,8 +132,8 @@ final class TrackpadView: UIView {
     private func queueAbs(_ p: CGPoint) {
         let r = activeArea
         guard r.width > 0, r.height > 0 else { return }
-        pendingAbs = CGPoint(x: min(max((p.x - r.minX) / r.width, 0), 1),
-                             y: min(max((p.y - r.minY) / r.height, 0), 1))
+        positions.append(CGPoint(x: min(max((p.x - r.minX) / r.width, 0), 1),
+                                 y: min(max((p.y - r.minY) / r.height, 0), 1)))
     }
 
     required init?(coder: NSCoder) {
@@ -154,8 +159,9 @@ final class TrackpadView: UIView {
         dragLocked = false
         link?.dragLocked = false
         hoverLast = nil
-        moveX = 0; moveY = 0; scrollX = 0; scrollY = 0
-        pendingAbs = nil
+        hoverPrevious = nil
+        moves = []; positions = []
+        scrollX = 0; scrollY = 0
         resetVelocity()
     }
 
@@ -173,17 +179,33 @@ final class TrackpadView: UIView {
             lastPencil = now
             if now - hoverT > 0.12 {                   // came back into range: don't jump
                 hoverLast = nil
+                hoverPrevious = nil
                 resetVelocity()
             }
+            let gap = now - hoverT
             hoverT = now
-            if absolute {
-                if hoverMode, contacts.isEmpty, link?.isReady == true { queueAbs(p) }
-            } else if let last = hoverLast, hoverMode, contacts.isEmpty, link?.isReady == true {
-                queueMove(p.x - last.x, p.y - last.y, at: now)
+            if hoverMode, contacts.isEmpty, link?.isReady == true {
+                if let last = hoverLast {
+                    let points = PathSmoothing.points(previous: hoverPrevious, current: last, next: p, gap: gap)
+                    var from = last
+                    for (i, point) in points.enumerated() {
+                        if absolute {
+                            queueAbs(point)
+                        } else {
+                            let t = now - gap * Double(points.count - 1 - i) / Double(points.count)
+                            queueMove(point.x - from.x, point.y - from.y, at: t)
+                        }
+                        from = point
+                    }
+                } else if absolute {
+                    queueAbs(p)
+                }
             }
+            hoverPrevious = hoverLast
             hoverLast = p
         default:
             hoverLast = nil
+            hoverPrevious = nil
         }
     }
 
@@ -212,7 +234,7 @@ final class TrackpadView: UIView {
             } else if fingerCount >= 2 {
                 if twoFinger == nil {
                     twoFinger = TwoFinger(start: now)
-                    moveX = 0; moveY = 0
+                    moves = []
                     if !dragLocked { setButton(false) }
                 }
                 if var g = twoFinger {
@@ -229,7 +251,8 @@ final class TrackpadView: UIView {
             let id = ObjectIdentifier(touch)
             guard var c = contacts[id] else { continue }
             let p = touch.location(in: self)
-            let dx = p.x - c.last.x, dy = p.y - c.last.y
+            let start = c.last
+            let dx = p.x - start.x, dy = p.y - start.y
             c.last = p
             c.moved += hypot(dx, dy)
             contacts[id] = c
@@ -244,10 +267,16 @@ final class TrackpadView: UIView {
                 continue
             }
 
-            if absolute {
-                queueAbs(p)
-            } else {
-                queueMove(dx, dy, at: now)
+            // All samples since the last event (Pencil: up to 240 a second), not just the newest.
+            var from = start
+            for sample in event?.coalescedTouches(for: touch) ?? [touch] {
+                let q = sample.location(in: self)
+                if absolute {
+                    queueAbs(q)
+                } else {
+                    queueMove(q.x - from.x, q.y - from.y, at: sample.timestamp)
+                }
+                from = q
             }
             if c.isPencil && !hoverMode {                // drag mode: press harder to hold
                 let pressure = touch.maximumPossibleForce > 0
@@ -355,11 +384,11 @@ final class TrackpadView: UIView {
         lastMoveT = t
         let dt = gapMs > 0 ? min(max(gapMs, 4), 50) : 8
         let v = Double(hypot(dx, dy)) / dt
-        velocity = (gapMs == 0 || gapMs > 50) ? v : velocity * 0.75 + v * 0.25
+        let keep = pow(0.75, dt / 8)                 // same smoothing however often samples arrive
+        velocity = (gapMs == 0 || gapMs > 50) ? v : velocity * keep + v * (1 - keep)
         let factor = defaults.double(forKey: "speed")
             * (1 + defaults.double(forKey: "accel") * min(velocity / 1.5, 2))
-        moveX += Double(dx) * factor
-        moveY += Double(dy) * factor
+        moves.append(CGPoint(x: Double(dx) * factor, y: Double(dy) * factor))
     }
 
     private func queueScroll(_ dx: CGFloat, _ dy: CGFloat) {
@@ -377,17 +406,39 @@ final class TrackpadView: UIView {
 
     @objc private func flush() {
         guard let link else { return }
-        if let a = pendingAbs {
-            link.sendInput(["t": "abs", "x": round5(a.x), "y": round5(a.y)])
-            pendingAbs = nil
+        if let last = positions.last {
+            if link.macSupportsPath && positions.count > 1 {
+                sendPath(positions.map { [round5($0.x), round5($0.y)] }, absolute: true, to: link)
+            } else {
+                link.sendInput(["t": "abs", "x": round5(last.x), "y": round5(last.y)])
+            }
+            positions = []
         }
-        if moveX != 0 || moveY != 0 {
-            link.sendInput(["t": "move", "dx": round2(moveX), "dy": round2(moveY)])
-            moveX = 0; moveY = 0
+        moves.removeAll { $0 == .zero }
+        if !moves.isEmpty {
+            if link.macSupportsPath && moves.count > 1 {
+                sendPath(moves.map { [round2($0.x), round2($0.y)] }, absolute: false, to: link)
+            } else {
+                let dx = moves.reduce(0) { $0 + Double($1.x) }, dy = moves.reduce(0) { $0 + Double($1.y) }
+                link.sendInput(["t": "move", "dx": round2(dx), "dy": round2(dy)])
+            }
+            moves = []
         }
         if scrollX != 0 || scrollY != 0 {
             link.sendInput(["t": "scroll", "dx": round2(scrollX), "dy": round2(scrollY)])
             scrollX = 0; scrollY = 0
+        }
+    }
+
+    /// Several samples in one message. The Mac plays them back `ms` apart, so
+    /// apps see a stream of small steps instead of one burst.
+    private func sendPath(_ points: [[Double]], absolute: Bool, to link: MacLink) {
+        var frame = 1.0 / 60
+        if let dl = displayLink, dl.targetTimestamp > dl.timestamp { frame = dl.targetTimestamp - dl.timestamp }
+        let ms = frame * 1000 * 0.8 / Double(points.count)   // finish before the next message arrives
+        for start in stride(from: 0, to: points.count, by: Self.maxPath) {
+            let part = points[start..<min(start + Self.maxPath, points.count)]
+            link.sendInput(["t": "path", "abs": absolute, "ms": round2(ms), "p": part.flatMap { $0 }])
         }
     }
 
