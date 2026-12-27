@@ -119,6 +119,11 @@ struct ContentView: View {
                 }
                 .allowsHitTesting(false)          // touches here still reach the trackpad
                 Spacer(minLength: 0)
+                if link.localPaused {             // works whatever the Pencil gestures are set to
+                    Button("Resume input") { link.setLocalPaused(false) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                }
                 Button("Settings") { showSettings = true }
                     .buttonStyle(.bordered)
             }
