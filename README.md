@@ -5,6 +5,10 @@ Use an iPad and Apple Pencil as a trackpad or drawing tablet for your Mac, over 
 - **iPad app** (`PencilTrackpad/`): reads the Pencil and your fingers.
 - **Mac app** (`PencilTrackpadMac/`): sits in the menu bar and moves the cursor.
 
+## Note: 
+This app is not on the web store since I do not own an Apple developer account. The iPad app can only be built from Xcode running on a mac, and a free AppleID will only sign the app for 7 days before it must be refreshed. Any help with this would be much appreciated.
+
+
 ## Requirements
 
 - A Mac on macOS 26.6 or later, with Xcode 27
