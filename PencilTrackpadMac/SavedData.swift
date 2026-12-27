@@ -30,7 +30,26 @@ enum SavedData {
         for url in files(in: library, bundleID: bundleID, appName: appName) {
             try? FileManager.default.removeItem(at: url)
         }
+        removeEmptyPreferences(bundleID: bundleID,
+                               file: library.appendingPathComponent("Preferences/\(bundleID).plist"))
     }
+
+    /// macOS can write the preferences file back, empty, after the app has quit.
+    /// This leaves a small script running for 10 seconds to remove it. A file with
+    /// settings in it is left alone, in case another copy of the app was opened.
+    private static func removeEmptyPreferences(bundleID: String, file: URL) {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", cleanupScript, "sh", bundleID, file.path]
+        try? task.run()
+    }
+
+    static let cleanupScript = """
+        for i in 1 2 3 4 5; do
+            sleep 2
+            [ -z "$(defaults read "$1" 2>/dev/null | tr -d '{}[:space:]')" ] && rm -f "$2"
+        done
+        """
 
     private static func contents(of folder: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []

@@ -51,7 +51,7 @@ Known limits: the iPad doesn't check that the Mac is genuine, all paired iPads s
 - **iPad:** delete the app. Its key and settings go with it.
 - **Mac:** click the pencil in the menu bar, then **More > Uninstall…**. It also clears a connected iPad's pairing. Dragging the app to the Trash instead leaves its preferences behind.
 
-macOS keeps its own records, so check these in System Settings afterward and remove the app if it's still listed: **Privacy & Security > Accessibility** and **General > Login Items & Extensions**. Then empty the Trash. To look for leftover files (this only lists them):
+macOS keeps its own records, so check these in System Settings afterward and remove the app if it's still listed: **Privacy & Security > Accessibility** and **General > Login Items & Extensions**. Then empty the Trash. To look for leftover files, wait 10 seconds and run this (it only lists them):
 
 ```
 find ~/Library -iname '*PencilTrackpadMac*' -not -path '*/Developer/*' 2>/dev/null
