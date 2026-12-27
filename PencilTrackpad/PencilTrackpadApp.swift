@@ -12,7 +12,6 @@ enum Defaults {
             "scroll": 1.0,          // scroll speed
             "invertScroll": false,
             "mode": "auto",         // "auto" | "hover" | "drag"
-            "orientation": "auto",  // "auto" | "landscape" | "portrait"
             "positioning": "relative",  // "relative" (trackpad) | "absolute" (drawpad)
             "keepAspect": true,         // drawpad keeps the Mac screen's proportions
             "areaSize": 1.0,            // drawpad area as a fraction of the iPad (0.3–1)
@@ -22,37 +21,9 @@ enum Defaults {
     }
 }
 
-/// Screen orientation lock. iPadOS only honours it when the app has
-/// "Requires full screen" ticked (target > General > Deployment Info).
-@MainActor
-final class AppDelegate: NSObject, UIApplicationDelegate {
-    static var mask: UIInterfaceOrientationMask = .all
-
-    func application(_ application: UIApplication,
-                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        Self.mask
-    }
-
-    static func apply(_ setting: String) {
-        switch setting {
-        case "landscape": mask = .landscape
-        case "portrait": mask = [.portrait, .portraitUpsideDown]
-        default: mask = .all
-        }
-        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
-            for window in scene.windows {
-                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            }
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
-        }
-    }
-}
-
 @main
 struct PencilTrackpadApp: App {
-    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var link = MacLink()
-    @AppStorage("orientation") private var orientation = "auto"
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -68,7 +39,6 @@ struct PencilTrackpadApp: App {
             switch phase {
             case .active:
                 UIApplication.shared.isIdleTimerDisabled = true   // don't auto-lock while in use
-                AppDelegate.apply(orientation)
                 link.start()
             case .background:
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -76,9 +46,6 @@ struct PencilTrackpadApp: App {
             default:
                 break
             }
-        }
-        .onChange(of: orientation) { _, value in
-            AppDelegate.apply(value)
         }
     }
 }
@@ -166,7 +133,6 @@ struct SettingsView: View {
     @AppStorage("scroll") private var scroll = 1.0
     @AppStorage("invertScroll") private var invertScroll = false
     @AppStorage("mode") private var mode = "auto"
-    @AppStorage("orientation") private var orientation = "auto"
     @AppStorage("positioning") private var positioning = "relative"
     @AppStorage("keepAspect") private var keepAspect = true
     @AppStorage("areaSize") private var areaSize = 1.0
@@ -224,17 +190,6 @@ struct SettingsView: View {
                 } footer: {
                     Text("Squeeze needs Apple Pencil Pro; double-tap works with Pencil Pro and 2nd generation. "
                          + "Drag lock holds the mouse button until the next gesture, for dragging windows or long selections.")
-                }
-                Section {
-                    Picker("Orientation", selection: $orientation) {
-                        Text("Follow iPad").tag("auto")
-                        Text("Landscape").tag("landscape")
-                        Text("Portrait").tag("portrait")
-                    }
-                } header: {
-                    Text("Screen")
-                } footer: {
-                    Text("Locks the trackpad horizontal or vertical even when the iPad is turned.")
                 }
                 Section("Scrolling") {
                     slider("Speed", $scroll, 0.2...4, "%.1f")
