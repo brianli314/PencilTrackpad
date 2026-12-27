@@ -1,6 +1,5 @@
 import AppKit
 import Combine
-import CryptoKit
 import Foundation
 import ServiceManagement
 
@@ -78,7 +77,7 @@ final class Agent: ObservableObject {
         let defaults = UserDefaults.standard
         var storedKey = defaults.string(forKey: "pairKey") ?? ""
         if storedKey.count < 32 {
-            storedKey = Self.randomToken()
+            storedKey = Pairing.newKey()
             defaults.set(storedKey, forKey: "pairKey")
         }
         key = storedKey
@@ -134,7 +133,7 @@ final class Agent: ObservableObject {
     }
 
     func forgetAllPairings() {
-        key = Self.randomToken()
+        key = Pairing.newKey()
         UserDefaults.standard.set(key, forKey: "pairKey")
         paired = []
         UserDefaults.standard.set(paired, forKey: "paired")
@@ -338,7 +337,7 @@ final class Agent: ObservableObject {
             return
         }
 
-        var nonce = Self.randomHex(16)
+        var nonce = Pairing.newNonce()
         send(socket, ["t": "challenge", "nonce": nonce])
         var reply = await readMessage(socket, timeout: 5)
 
@@ -352,15 +351,14 @@ final class Agent: ObservableObject {
             }
             update(id) { $0.state = .connecting }
             send(socket, ["t": "paired", "key": key])
-            nonce = Self.randomHex(16)
+            nonce = Pairing.newNonce()
             send(socket, ["t": "challenge", "nonce": nonce])
             reply = await readMessage(socket, timeout: 5)
         }
 
         guard let reply else { return }                         // app went away: not a failed proof
-        let expected = Self.hmacHex(key: key, message: nonce)
         guard reply["t"] as? String == "auth", let mac = reply["mac"] as? String,
-              Self.constantTimeEqual(mac, expected) else {
+              Pairing.isValid(proof: mac, key: key, nonce: nonce) else {
             if limiter.fail() { note("Too many failed attempts; refusing connections for 5 min") }
             if let udid = device(id)?.udid { setPaired(udid, false) }
             update(id) { $0.error = "The iPad has an old pairing. Click Connect to pair again." }
@@ -466,56 +464,5 @@ final class Agent: ObservableObject {
     private static func unit(_ value: Any?) -> Double? {
         guard let d = (value as? NSNumber)?.doubleValue, d.isFinite else { return nil }
         return min(max(d, 0), 1)
-    }
-
-    private static func randomBytes(_ count: Int) -> Data {
-        SymmetricKey(size: SymmetricKeySize(bitCount: count * 8)).withUnsafeBytes { Data($0) }
-    }
-
-    private static func randomHex(_ count: Int) -> String {
-        randomBytes(count).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func randomToken() -> String {
-        randomBytes(32).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-
-    private static func hmacHex(key: String, message: String) -> String {
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: Data(key.utf8)))
-        return mac.map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
-        let x = Array(a.utf8), y = Array(b.utf8)
-        guard x.count == y.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<x.count { diff |= x[i] ^ y[i] }
-        return diff == 0
-    }
-}
-
-/// 5 failed key proofs within a minute → refuse new connections for 5 minutes.
-struct Limiter {
-    private var fails: [TimeInterval] = []
-    private var blockedUntil: TimeInterval = 0
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
-
-    var isBlocked: Bool { blockedUntil > now }
-
-    /// Records a failure; returns true if this one triggered the block.
-    mutating func fail() -> Bool {
-        let t = now
-        fails = fails.filter { t - $0 < 60 } + [t]
-        guard fails.count >= 5 else { return false }
-        blockedUntil = t + 300
-        fails = []
-        return true
-    }
-
-    mutating func reset() {
-        fails = []
     }
 }
