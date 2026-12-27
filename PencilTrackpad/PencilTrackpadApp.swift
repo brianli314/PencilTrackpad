@@ -13,6 +13,9 @@ enum Defaults {
             "invertScroll": false,
             "mode": "auto",         // "auto" | "hover" | "drag"
             "orientation": "auto",  // "auto" | "landscape" | "portrait"
+            "positioning": "relative",  // "relative" (trackpad) | "absolute" (drawpad)
+            "keepAspect": true,         // drawpad keeps the Mac screen's proportions
+            "areaSize": 1.0,            // drawpad area as a fraction of the iPad (0.3–1)
             "squeezeAction": "rightClick",   // Apple Pencil Pro squeeze
             "tapAction": "dragLock",         // Apple Pencil double-tap
         ]
@@ -83,6 +86,7 @@ struct PencilTrackpadApp: App {
 struct ContentView: View {
     @EnvironmentObject private var link: MacLink
     @AppStorage("mode") private var mode = "auto"
+    @AppStorage("positioning") private var positioning = "relative"
     @State private var showSettings = false
 
     var body: some View {
@@ -102,6 +106,9 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                     if link.hoverDetected || mode != "auto" {
                         Text("· " + modeLabel).font(.footnote).foregroundStyle(.tertiary)
+                    }
+                    if positioning == "absolute" {
+                        Text("· drawpad").font(.footnote).foregroundStyle(.tertiary)
                     }
                     if link.dragLocked {
                         Text("· drag locked").font(.footnote.weight(.semibold)).foregroundStyle(.blue)
@@ -155,15 +162,40 @@ struct SettingsView: View {
     @AppStorage("invertScroll") private var invertScroll = false
     @AppStorage("mode") private var mode = "auto"
     @AppStorage("orientation") private var orientation = "auto"
+    @AppStorage("positioning") private var positioning = "relative"
+    @AppStorage("keepAspect") private var keepAspect = true
+    @AppStorage("areaSize") private var areaSize = 1.0
     @AppStorage("squeezeAction") private var squeezeAction = "rightClick"
     @AppStorage("tapAction") private var tapAction = "dragLock"
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Pointer") {
-                    slider("Speed", $speed, 0.3...5, "%.1f")
-                    slider("Acceleration", $accel, 0...2, "%.1f")
+                Section {
+                    Picker("Positioning", selection: $positioning) {
+                        Text("Trackpad").tag("relative")
+                        Text("Drawpad").tag("absolute")
+                    }
+                    if positioning == "absolute" {
+                        Toggle("Keep screen proportions", isOn: $keepAspect)
+                        HStack {
+                            Text("Area size")
+                            Slider(value: $areaSize, in: 0.3...1)
+                            Text("\(Int((areaSize * 100).rounded()))%")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, alignment: .trailing)
+                        }
+                    } else {
+                        slider("Speed", $speed, 0.3...5, "%.1f")
+                        slider("Acceleration", $accel, 0...2, "%.1f")
+                    }
+                } header: {
+                    Text("Pointer")
+                } footer: {
+                    Text("Trackpad moves the cursor by how far you slide. Drawpad maps the iPad to the Mac's "
+                         + "main display, so each spot on the iPad is a fixed spot on the screen, like a drawing tablet. "
+                         + "A smaller area size makes a smaller patch of the iPad cover the whole screen.")
                 }
                 Section {
                     Picker("Mode", selection: $mode) {

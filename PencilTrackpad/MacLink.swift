@@ -25,6 +25,7 @@ final class MacLink: ObservableObject {
     @Published private(set) var status = Status(text: MacLink.waitingText, color: .gray, isReady: false)
     @Published var hoverDetected = false
     @Published var dragLocked = false
+    @Published private(set) var displayAspect: Double?   // width / height of the Mac's main display
     @Published private(set) var localPaused = false   // paused from the Pencil, on this iPad
 
     /// Called when a session ends, so the input view can drop any held button.
@@ -203,6 +204,7 @@ final class MacLink: ObservableObject {
         case "ok":
             authed = true
             paused = msg["paused"] as? Bool ?? false
+            if let a = (msg["aspect"] as? NSNumber)?.doubleValue, a > 0.2, a < 5 { displayAspect = a }
             updateReadyStatus()
         case "status":
             paused = msg["paused"] as? Bool ?? false

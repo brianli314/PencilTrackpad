@@ -38,6 +38,22 @@ final class Mouse {
              delta: (Int64(ddx), Int64(ddy)))
     }
 
+    /// Drawpad: jump to a spot on the main display (nx, ny from 0 to 1).
+    func moveTo(nx: Double, ny: Double) {
+        let r = CGDisplayBounds(CGMainDisplayID())
+        let target = CGPoint(x: r.minX + CGFloat(nx) * (r.width - 1),
+                             y: r.minY + CGFloat(ny) * (r.height - 1))
+        let p = position()
+        post(buttonDown ? .leftMouseDragged : .mouseMoved, at: target, button: .left,
+             delta: (Int64((target.x - p.x).rounded()), Int64((target.y - p.y).rounded())))
+    }
+
+    /// Width / height of the main display, sent to the iPad for the drawpad area.
+    var mainDisplayAspect: Double {
+        let r = CGDisplayBounds(CGMainDisplayID())
+        return r.height > 0 ? Double(r.width / r.height) : 1.6
+    }
+
     func down() {
         guard !buttonDown else { return }
         let p = position()

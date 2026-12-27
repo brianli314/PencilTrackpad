@@ -309,7 +309,7 @@ final class Agent: ObservableObject {
         activeID = id
         update(id) { $0.state = .connected }
         note("Connected to \(name(id))")
-        send(socket, ["t": "ok", "paused": paused])
+        send(socket, ["t": "ok", "paused": paused, "aspect": mouse.mainDisplayAspect])
 
         while let line = await socket.readLine() {
             guard activeID == id else { return }
@@ -337,6 +337,8 @@ final class Agent: ObservableObject {
     private func apply(_ msg: [String: Any]) {
         switch msg["t"] as? String {
         case "move": mouse.move(dx: Self.num(msg["dx"]), dy: Self.num(msg["dy"]))
+        case "abs":
+            if let x = Self.unit(msg["x"]), let y = Self.unit(msg["y"]) { mouse.moveTo(nx: x, ny: y) }
         case "down": mouse.down()
         case "up": mouse.up()
         case "click": mouse.click()
@@ -394,6 +396,11 @@ final class Agent: ObservableObject {
     private static func num(_ value: Any?) -> Double {
         guard let d = (value as? NSNumber)?.doubleValue, d.isFinite else { return 0 }
         return min(max(d, -400), 400)
+    }
+
+    private static func unit(_ value: Any?) -> Double? {
+        guard let d = (value as? NSNumber)?.doubleValue, d.isFinite else { return nil }
+        return min(max(d, 0), 1)
     }
 
     private static func randomBytes(_ count: Int) -> Data {

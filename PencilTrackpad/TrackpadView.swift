@@ -12,7 +12,9 @@ struct TrackpadRepresentable: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: TrackpadView, context: Context) {}
+    func updateUIView(_ uiView: TrackpadView, context: Context) {
+        uiView.setNeedsLayout()          // e.g. the Mac's screen shape arrived: redraw the drawpad area
+    }
 }
 
 /// Turns Apple Pencil and finger input into mouse messages for the Mac.
@@ -60,6 +62,10 @@ final class TrackpadView: UIView {
     private var defaults: UserDefaults { .standard }
     private var mode: String { defaults.string(forKey: "mode") ?? "auto" }
     private var hoverMode: Bool { mode == "hover" || (mode == "auto" && hoverSeen) }
+    /// Drawpad: each spot on the iPad maps to a fixed spot on the Mac's main display.
+    private var absolute: Bool { defaults.string(forKey: "positioning") == "absolute" }
+    private var pendingAbs: CGPoint?            // 0…1 position waiting to be sent
+    private let areaLayer = CAShapeLayer()      // outline of the drawpad area
     private var fingerCount: Int { contacts.values.filter { !$0.isPencil }.count }
 
     override init(frame: CGRect) {
@@ -75,6 +81,54 @@ final class TrackpadView: UIView {
         if #available(iOS 17.5, *) {
             addInteraction(UIPencilInteraction(delegate: self))
         }
+        areaLayer.fillColor = UIColor.clear.cgColor
+        areaLayer.strokeColor = UIColor.white.withAlphaComponent(0.22).cgColor
+        areaLayer.lineWidth = 1.5
+        areaLayer.lineDashPattern = [8, 6]
+        layer.addSublayer(areaLayer)
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged),
+                                               name: UserDefaults.didChangeNotification, object: nil)
+    }
+
+    @objc private func settingsChanged() {
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        areaLayer.frame = bounds
+        areaLayer.path = absolute ? UIBezierPath(roundedRect: activeArea, cornerRadius: 12).cgPath : nil
+        CATransaction.commit()
+    }
+
+    /// The part of the iPad that maps to the Mac's screen. With "keep proportions"
+    /// it has the screen's shape; "area size" shrinks it (centred) so a smaller
+    /// patch covers the whole screen. Touches outside it pin to its edge.
+    private var activeArea: CGRect {
+        let b = bounds
+        guard b.width > 0, b.height > 0 else { return b }
+        var r = b
+        if defaults.bool(forKey: "keepAspect"), let a = link?.displayAspect, a > 0 {
+            if b.width / b.height > a {
+                let w = b.height * a
+                r = CGRect(x: b.midX - w / 2, y: b.minY, width: w, height: b.height)
+            } else {
+                let h = b.width / a
+                r = CGRect(x: b.minX, y: b.midY - h / 2, width: b.width, height: h)
+            }
+        }
+        let size = CGFloat(min(max(defaults.double(forKey: "areaSize"), 0.3), 1))
+        let w = r.width * size, h = r.height * size
+        return CGRect(x: r.midX - w / 2, y: r.midY - h / 2, width: w, height: h)
+    }
+
+    private func queueAbs(_ p: CGPoint) {
+        let r = activeArea
+        guard r.width > 0, r.height > 0 else { return }
+        pendingAbs = CGPoint(x: min(max((p.x - r.minX) / r.width, 0), 1),
+                             y: min(max((p.y - r.minY) / r.height, 0), 1))
     }
 
     required init?(coder: NSCoder) {
@@ -101,6 +155,7 @@ final class TrackpadView: UIView {
         link?.dragLocked = false
         hoverLast = nil
         moveX = 0; moveY = 0; scrollX = 0; scrollY = 0
+        pendingAbs = nil
         resetVelocity()
     }
 
@@ -121,7 +176,9 @@ final class TrackpadView: UIView {
                 resetVelocity()
             }
             hoverT = now
-            if let last = hoverLast, hoverMode, contacts.isEmpty, link?.isReady == true {
+            if absolute {
+                if hoverMode, contacts.isEmpty, link?.isReady == true { queueAbs(p) }
+            } else if let last = hoverLast, hoverMode, contacts.isEmpty, link?.isReady == true {
                 queueMove(p.x - last.x, p.y - last.y, at: now)
             }
             hoverLast = p
@@ -145,6 +202,9 @@ final class TrackpadView: UIView {
             contacts[ObjectIdentifier(touch)] = Contact(last: touch.location(in: self), t0: now,
                                                         moved: 0, isPencil: isPencil)
             resetVelocity()
+            if absolute && twoFinger == nil && (isPencil || fingerCount == 1) {
+                queueAbs(touch.location(in: self))       // drawpad: jump to where you touched
+            }
             if isPencil {
                 lastPencil = now
                 hoverLast = nil
@@ -184,7 +244,11 @@ final class TrackpadView: UIView {
                 continue
             }
 
-            queueMove(dx, dy, at: now)
+            if absolute {
+                queueAbs(p)
+            } else {
+                queueMove(dx, dy, at: now)
+            }
             if c.isPencil && !hoverMode {                // drag mode: press harder to hold
                 let pressure = touch.maximumPossibleForce > 0
                     ? Double(touch.force / touch.maximumPossibleForce) : 0
@@ -313,6 +377,10 @@ final class TrackpadView: UIView {
 
     @objc private func flush() {
         guard let link else { return }
+        if let a = pendingAbs {
+            link.sendInput(["t": "abs", "x": round5(a.x), "y": round5(a.y)])
+            pendingAbs = nil
+        }
         if moveX != 0 || moveY != 0 {
             link.sendInput(["t": "move", "dx": round2(moveX), "dy": round2(moveY)])
             moveX = 0; moveY = 0
@@ -324,6 +392,7 @@ final class TrackpadView: UIView {
     }
 
     private func round2(_ v: Double) -> Double { (v * 100).rounded() / 100 }
+    private func round5(_ v: CGFloat) -> Double { (Double(v) * 100_000).rounded() / 100_000 }
 }
 
 extension TrackpadView: UIPencilInteractionDelegate {
