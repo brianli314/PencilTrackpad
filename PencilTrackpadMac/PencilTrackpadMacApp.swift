@@ -3,7 +3,7 @@ import SwiftUI
 
 // Pencil Trackpad for Mac: a menu bar app that lists iPads plugged in over
 // USB with the Pencil Trackpad app open, and turns the one you connect into
-// a trackpad for this Mac. Replaces agent.py (see README.md).
+// a trackpad for this Mac. See README.md.
 
 @main
 struct PencilTrackpadMacApp: App {

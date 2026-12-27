@@ -4,7 +4,7 @@ import Foundation
 import Network
 import SwiftUI
 
-/// The connection to agent.py on the Mac.
+/// The connection to the Pencil Trackpad app on the Mac.
 ///
 /// The app listens on 127.0.0.1:2345 only. The Mac's usbmuxd tunnels the USB
 /// cable to that port, so the app is reachable over the cable and nothing on
@@ -17,7 +17,7 @@ final class MacLink: ObservableObject {
         var isReady: Bool
     }
 
-    static let port: NWEndpoint.Port = 2345   // must match APP_PORT in agent.py
+    static let port: NWEndpoint.Port = 2345   // must match Agent.appPort in the Mac app
 
     static let waitingText = "Click Connect in Pencil Trackpad on your Mac"
 
@@ -263,7 +263,7 @@ final class MacLink: ObservableObject {
 
     private func updateReadyStatus() {
         if paused {
-            setStatus("Paused on the Mac (press Enter in its terminal)", .orange, ready: true)
+            setStatus("Paused on the Mac (turn Input on in its menu)", .orange, ready: true)
         } else {
             setStatus("Connected over USB", .green, ready: true)
         }

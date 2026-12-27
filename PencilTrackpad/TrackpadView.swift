@@ -19,7 +19,7 @@ struct TrackpadRepresentable: UIViewRepresentable {
 
 /// Turns Apple Pencil and finger input into mouse messages for the Mac.
 ///
-/// Gestures (same as the web version):
+/// Gestures:
 /// - Pencil or one finger: slide to move, tap to click
 /// - Pencil in drag mode: press harder to hold the button (drag)
 /// - Pencil in hover mode: hover to move, touch to click/drag

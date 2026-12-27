@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Pencil Trackpad (USB): the iPad side. Reads Apple Pencil / finger input and
-// sends it over the USB cable to agent.py on the Mac. See README.md.
+// sends it over the USB cable to the Mac app. See README.md.
 
 enum Defaults {
     static var values: [String: Any] {
@@ -201,7 +201,7 @@ struct SettingsView: View {
                         dismiss()
                     }
                 } footer: {
-                    Text("The next connection will ask you to approve pairing in the Mac's terminal again.")
+                    Text("The next connection will ask you to approve pairing on the Mac again.")
                 }
             }
             .navigationTitle("Settings")

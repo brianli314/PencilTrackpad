@@ -27,7 +27,7 @@ struct PairingRequest: Identifiable, Equatable {
 /// Finds iPads with Pencil Trackpad open, connects when asked, checks the
 /// pairing key, and turns the iPad's messages into mouse events.
 ///
-/// Security (same as agent.py):
+/// Security:
 /// - Only the USB cable: the iPad app listens on 127.0.0.1, reached via usbmuxd.
 /// - Pairing: the key is given to an iPad only after you approve it here; every
 ///   later connection must prove it has the key (HMAC challenge-response).
