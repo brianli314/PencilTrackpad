@@ -20,8 +20,12 @@ enum SavedData {
     }
 
     static func erase(bundleID: String, appName: String) {
-        UserDefaults.standard.removePersistentDomain(forName: bundleID)
-        UserDefaults.standard.synchronize()
+        let defaults = UserDefaults.standard
+        defaults.synchronize()          // changes not yet saved could otherwise survive the removal
+        for key in (defaults.persistentDomain(forName: bundleID) ?? [:]).keys { defaults.removeObject(forKey: key) }
+        defaults.synchronize()
+        defaults.removePersistentDomain(forName: bundleID)
+        defaults.synchronize()
         guard let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
         for url in files(in: library, bundleID: bundleID, appName: appName) {
             try? FileManager.default.removeItem(at: url)

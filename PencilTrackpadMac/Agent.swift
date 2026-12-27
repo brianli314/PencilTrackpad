@@ -168,13 +168,16 @@ final class Agent: ObservableObject {
         }
 
         // requiresApproval: still registered, but switched off in System Settings.
-        let wasLoginItem = [.enabled, .requiresApproval].contains(SMAppService.mainApp.status)
-        if wasLoginItem {
+        let loginStatus = SMAppService.mainApp.status
+        let wasLoginItem = loginStatus == .enabled
+        if wasLoginItem || loginStatus == .requiresApproval {
             do {
                 try await SMAppService.mainApp.unregister()
-            } catch {
+            } catch where wasLoginItem {
                 uninstallError = "Couldn't turn off Open at login: \(error.localizedDescription)"
                 return
+            } catch {
+                // Already switched off, so it can't start anything: carry on.
             }
         }
 
@@ -183,7 +186,8 @@ final class Agent: ObservableObject {
         Accessibility.reset(bundleID: bundleID)    // while macOS can still look the app up by its id
 
         do {
-            _ = try await NSWorkspace.shared.recycle([app])
+            // Not NSWorkspace.recycle, which may go through Finder and refuse an open app.
+            try FileManager.default.trashItem(at: app, resultingItemURL: nil)
         } catch {
             if wasLoginItem { try? SMAppService.mainApp.register() }
             setPaused(wasPaused)
@@ -454,8 +458,11 @@ final class Agent: ObservableObject {
 
     private func watchAccessibility() async {
         while !Task.isCancelled {
-            let trusted = Accessibility.isTrusted
-            if trusted != axTrusted { axTrusted = trusted }
+            // Not while uninstalling: asking could put the app back in macOS's list.
+            if !uninstalling {
+                let trusted = Accessibility.isTrusted
+                if trusted != axTrusted { axTrusted = trusted }
+            }
             try? await Task.sleep(for: .seconds(2))
         }
     }
